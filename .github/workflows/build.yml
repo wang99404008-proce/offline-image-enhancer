@@ -1,0 +1,52 @@
+name: Build Windows Offline Image Enhancer
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build with PyInstaller (onedir)
+        run: |
+          pyinstaller --noconfirm --onedir --windowed `
+            --name "OfflineImageEnhancer" `
+            --collect-all ttkbootstrap `
+            --collect-all onnxruntime `
+            enhancer_app.py
+
+      - name: Copy models folder into dist
+        shell: pwsh
+        run: |
+          $target = "dist/OfflineImageEnhancer/models"
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          if (Test-Path "models/*.onnx") {
+            Copy-Item "models/*.onnx" -Destination $target -Force
+          }
+
+      - name: Zip portable package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/OfflineImageEnhancer/*" -DestinationPath "OfflineImageEnhancer-Windows-x64.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OfflineImageEnhancer-Windows-x64
+          path: OfflineImageEnhancer-Windows-x64.zip
