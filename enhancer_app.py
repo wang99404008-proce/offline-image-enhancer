@@ -27,16 +27,16 @@ if sys.platform == "win32":
 
 SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
-# MUJI 無印良品色票
+# 無印風色票（不顯示 MUJI 字樣）
 MUJI_BG = "#F4F1EA"          # 暖米白底色
 MUJI_PANEL = "#FAF8F5"       # 象牙白面板
 MUJI_CARD = "#EAE5DC"        # 原木卡紙灰
 MUJI_BORDER = "#D5CFC4"      # 細棉紙邊框
 MUJI_TEXT = "#3A3835"        # 炭灰墨字
 MUJI_MUTED = "#7A756E"       # 淺灰字
-MUJI_ACCENT = "#7F6A57"      # 無印木褐主色
+MUJI_ACCENT = "#7F6A57"      # 木褐主色
 MUJI_SELECT = "#5E564E"      # 選取深褐
-MUJI_RED = "#9E3B33"         # MUJI 標誌赤陶紅（僅做狀態/重點提示）
+MUJI_RED = "#9E3B33"         # 赤陶紅提示
 
 
 def get_base_dir() -> Path:
@@ -168,7 +168,7 @@ class ImageProcessor:
 class EnhancerApp(ttk.Window):
     def __init__(self):
         super().__init__(themename="flatly")
-        self.title("MUJI 離線影像工作台")
+        self.title("離線影像清晰與色彩工作台")
         self.geometry("1360x800")
         self.minsize(1120, 680)
         self.configure(bg=MUJI_BG)
@@ -180,7 +180,7 @@ class EnhancerApp(ttk.Window):
         self.selected_idx: int | None = None
         self._syncing_ui = False
         self._tk_img = None
-        self._dnd_status = "未啟用"
+        self._dnd_hooks = []
 
         self.show_original = tk.BooleanVar(value=False)
         self.exposure_var = tk.DoubleVar(value=0.0)
@@ -193,7 +193,7 @@ class EnhancerApp(ttk.Window):
         self._build_ui()
         self.bind("<Control-v>", self._on_paste_files)
         self.bind("<Control-V>", self._on_paste_files)
-        self.after(200, self._enable_windows_drag_and_drop)
+        self.after(250, self._enable_windows_drag_and_drop)
 
     def _setup_muji_styles(self):
         s = self.style
@@ -203,11 +203,12 @@ class EnhancerApp(ttk.Window):
         s.configure("Muji.TLabelframe", background=MUJI_PANEL, bordercolor=MUJI_BORDER, relief="solid")
         s.configure("Muji.TLabelframe.Label", background=MUJI_PANEL, foreground=MUJI_ACCENT, font=("Microsoft JhengHei UI", 9, "bold"))
         s.configure("MujiTitle.TLabel", background=MUJI_BG, foreground=MUJI_TEXT, font=("Microsoft JhengHei UI", 14, "bold"))
-        s.configure("MujiBadge.TLabel", background=MUJI_RED, foreground="#FFFFFF", font=("Microsoft JhengHei UI", 8, "bold"), padding=(6, 2))
         s.configure("MujiSub.TLabel", background=MUJI_BG, foreground=MUJI_MUTED, font=("Microsoft JhengHei UI", 9))
         s.configure("MujiCardSub.TLabel", background=MUJI_PANEL, foreground=MUJI_MUTED, font=("Microsoft JhengHei UI", 9))
-        s.configure("Muji.TCheckbutton", background=MUJI_PANEL, foreground=MUJI_TEXT)
         s.configure("Muji.TSeparator", background=MUJI_BORDER)
+
+        # 還原原本的 round-toggle 開關樣式並套用暖米白/木褐
+        s.configure("MujiToggle.RoundToggle.Toolbutton", background=MUJI_BG, foreground=MUJI_TEXT, font=("Microsoft JhengHei UI", 9))
 
         s.configure("MujiPrimary.TButton", background=MUJI_ACCENT, foreground="#FFFFFF", bordercolor=MUJI_ACCENT, focusthickness=0)
         s.map("MujiPrimary.TButton", background=[("active", MUJI_SELECT)])
@@ -221,10 +222,9 @@ class EnhancerApp(ttk.Window):
         s.configure("Muji.Horizontal.TScale", background=MUJI_PANEL, troughcolor=MUJI_CARD, bordercolor=MUJI_BORDER)
 
     def _build_ui(self):
-        # 頂部無印風標題列
+        # 頂部標題列（已移除 MUJI 徽章）
         top = ttk.Frame(self, style="Muji.TFrame", padding=(20, 14))
         top.pack(fill=X)
-        ttk.Label(top, text="MUJI", style="MujiBadge.TLabel").pack(side=LEFT, padx=(0, 10))
         ttk.Label(top, text="離線影像清晰與色彩工作台", style="MujiTitle.TLabel").pack(side=LEFT)
 
         ai_txt = (
@@ -309,16 +309,13 @@ class EnhancerApp(ttk.Window):
         p_bar = ttk.Frame(preview_panel, style="Muji.TFrame", padding=(0, 10, 0, 0))
         p_bar.pack(fill=X)
 
-        tk.Checkbutton(
+        # 還原原本開關設定（round-toggle）
+        ttk.Checkbutton(
             p_bar,
             text="檢視原圖",
             variable=self.show_original,
             command=self.refresh_canvas,
-            bg=MUJI_BG,
-            fg=MUJI_TEXT,
-            activebackground=MUJI_BG,
-            selectcolor=MUJI_PANEL,
-            font=("Microsoft JhengHei UI", 9),
+            bootstyle="round-toggle",
         ).pack(side=LEFT)
 
         self.info_label = ttk.Label(p_bar, text="尚未選擇檔案", style="MujiSub.TLabel")
@@ -395,15 +392,17 @@ class EnhancerApp(ttk.Window):
             user32 = ctypes.windll.user32
             shell32 = ctypes.windll.shell32
 
-            hwnd = user32.GetAncestor(int(self.winfo_id()), 2)  # GA_ROOT = 2
-            if not hwnd:
-                hwnd = int(self.winfo_id())
-
-            shell32.DragAcceptFiles(hwnd, True)
+            hwnd_child = int(self.winfo_id())
+            hwnd_root = user32.GetAncestor(hwnd_child, 2) or hwnd_child
+            targets = list(dict.fromkeys([hwnd_root, hwnd_child]))
 
             WM_DROPFILES = 0x0233
+            WM_COPYGLOBALDATA = 0x0049
+            MSGFLT_ALLOW = 1
             GWL_WNDPROC = -4
             WNDPROC = ctypes.WINFUNCTYPE(wintypes.LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            change_filter = getattr(user32, "ChangeWindowMessageFilterEx", None)
 
             if sys.maxsize > 2**32:
                 get_wndproc = user32.GetWindowLongPtrW
@@ -416,27 +415,39 @@ class EnhancerApp(ttk.Window):
                 get_wndproc.restype = ctypes.c_long
                 set_wndproc.restype = ctypes.c_long
 
-            def py_wndproc(h, msg, wparam, lparam):
-                if msg == WM_DROPFILES:
-                    hdrop = wparam
-                    count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
-                    paths = []
-                    for i in range(count):
-                        buf_len = shell32.DragQueryFileW(hdrop, i, None, 0) + 1
-                        buf = ctypes.create_unicode_buffer(buf_len)
-                        shell32.DragQueryFileW(hdrop, i, buf, buf_len)
-                        paths.append(buf.value)
-                    shell32.DragFinish(hdrop)
-                    self.after(0, lambda p=paths: self.add_paths(p))
-                    return 0
-                return user32.CallWindowProcW(self._old_wndproc, h, msg, wparam, lparam)
+            for hwnd in targets:
+                if change_filter:
+                    change_filter(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None)
+                    change_filter(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None)
+                shell32.DragAcceptFiles(hwnd, True)
 
-            self._wndproc_ref = WNDPROC(py_wndproc)
-            self._old_wndproc = set_wndproc(hwnd, GWL_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p).value)
-            self._dnd_status = "已啟用"
+                state = {"old_proc": None}
+
+                def make_proc(st):
+                    def py_wndproc(h, msg, wparam, lparam):
+                        if msg == WM_DROPFILES:
+                            hdrop = wparam
+                            count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                            paths = []
+                            for i in range(count):
+                                buf_len = shell32.DragQueryFileW(hdrop, i, None, 0) + 1
+                                buf = ctypes.create_unicode_buffer(buf_len)
+                                shell32.DragQueryFileW(hdrop, i, buf, buf_len)
+                                paths.append(buf.value)
+                            shell32.DragFinish(hdrop)
+                            self.after(0, lambda p=paths: self.add_paths(p))
+                            return 0
+                        return user32.CallWindowProcW(st["old_proc"], h, msg, wparam, lparam)
+                    return WNDPROC(py_wndproc)
+
+                proc_ref = make_proc(state)
+                old_proc = set_wndproc(hwnd, GWL_WNDPROC, ctypes.cast(proc_ref, ctypes.c_void_p).value)
+                state["old_proc"] = old_proc
+                self._dnd_hooks.append((hwnd, proc_ref, state))
+
+            self.status_label.configure(text="狀態：就緒（支援拖曳、Ctrl+V 貼上）")
         except Exception as e:
-            self._dnd_status = f"受限({e})"
-            self.status_label.configure(text=f"狀態：拖曳 {self._dnd_status}，可用「加入檔案」或 Ctrl+V")
+            self.status_label.configure(text=f"狀態：拖曳受限({e})，請用 Ctrl+V 貼上")
 
     def _on_paste_files(self, event=None):
         """支援從剪貼簿貼上檔案路徑（如在檔案總管複製後按 Ctrl+V）"""
