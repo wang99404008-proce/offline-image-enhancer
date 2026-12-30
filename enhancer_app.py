@@ -16,7 +16,6 @@ try:
 except ImportError:
     HAS_ORT = False
 
-# Windows 原生拖曳支援（免額外裝 tkinterdnd2，PyInstaller 打包較穩）
 HAS_WIN_DND = False
 if sys.platform == "win32":
     try:
@@ -26,8 +25,18 @@ if sys.platform == "win32":
     except Exception:
         HAS_WIN_DND = False
 
-
 SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+# MUJI 無印良品色票
+MUJI_BG = "#F4F1EA"          # 暖米白底色
+MUJI_PANEL = "#FAF8F5"       # 象牙白面板
+MUJI_CARD = "#EAE5DC"        # 原木卡紙灰
+MUJI_BORDER = "#D5CFC4"      # 細棉紙邊框
+MUJI_TEXT = "#3A3835"        # 炭灰墨字
+MUJI_MUTED = "#7A756E"       # 淺灰字
+MUJI_ACCENT = "#7F6A57"      # 無印木褐主色
+MUJI_SELECT = "#5E564E"      # 選取深褐
+MUJI_RED = "#9E3B33"         # MUJI 標誌赤陶紅（僅做狀態/重點提示）
 
 
 def get_base_dir() -> Path:
@@ -56,8 +65,6 @@ class FileEntry:
 
 
 class ImageProcessor:
-    """核心離線影像處理引擎（32-bit 浮點色彩運算 + ONNX DirectML 切片推論）"""
-
     def __init__(self):
         self.ort_session = None
         self.model_name = None
@@ -103,35 +110,26 @@ class ImageProcessor:
     @staticmethod
     def adjust_color_and_sharpness(img_bgr: np.ndarray, p: EditParams) -> np.ndarray:
         img = img_bgr.astype(np.float32) / 255.0
-
         if abs(p.exposure_ev) > 1e-3:
             img = img * (2.0 ** p.exposure_ev)
-
         if abs(p.contrast - 1.0) > 1e-3:
             img = (img - 0.5) * p.contrast + 0.5
-
         img = np.clip(img, 0.0, 1.0)
-
         if abs(p.saturation - 1.0) > 1e-3:
             hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
             hsv[:, :, 1] = np.clip(hsv[:, :, 1] * p.saturation, 0.0, 1.0)
             img = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
-
         img_u8 = np.clip(img * 255.0, 0, 255).astype(np.uint8)
-
         if p.denoise:
             img_u8 = cv2.bilateralFilter(img_u8, d=5, sigmaColor=25, sigmaSpace=25)
-
         if p.sharpness > 1e-3:
             gaussian = cv2.GaussianBlur(img_u8, (0, 0), sigmaX=1.5)
             img_u8 = cv2.addWeighted(img_u8, 1.0 + p.sharpness, gaussian, -p.sharpness, 0)
-
         return img_u8
 
     def run_onnx_tiled(self, img_bgr: np.ndarray, tile_size: int = 512, overlap: int = 32) -> np.ndarray:
         if self.ort_session is None:
             return img_bgr
-
         input_name = self.ort_session.get_inputs()[0].name
         img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         h, w, c = img_rgb.shape
@@ -144,20 +142,16 @@ class ImageProcessor:
 
         output = np.zeros((h * scale, w * scale, c), dtype=np.float32)
         weight = np.zeros((h * scale, w * scale, 1), dtype=np.float32)
-
         step = max(64, tile_size - overlap * 2)
+
         for y in range(0, h, step):
             for x in range(0, w, step):
-                y1 = max(y - overlap, 0)
-                x1 = max(x - overlap, 0)
-                y2 = min(y + step + overlap, h)
-                x2 = min(x + step + overlap, w)
-
+                y1, x1 = max(y - overlap, 0), max(x - overlap, 0)
+                y2, x2 = min(y + step + overlap, h), min(x + step + overlap, w)
                 tile = img_rgb[y1:y2, x1:x2, :]
                 tile_in = np.transpose(tile, (2, 0, 1))[np.newaxis, ...]
                 pred = self.ort_session.run(None, {input_name: tile_in})[0]
                 pred_img = np.clip(np.transpose(pred[0], (1, 2, 0)), 0.0, 1.0)
-
                 output[y1 * scale : y2 * scale, x1 * scale : x2 * scale, :] += pred_img
                 weight[y1 * scale : y2 * scale, x1 * scale : x2 * scale, :] += 1.0
 
@@ -174,19 +168,19 @@ class ImageProcessor:
 class EnhancerApp(ttk.Window):
     def __init__(self):
         super().__init__(themename="flatly")
-        self.title("離線影像清晰與色彩增強工作台")
+        self.title("MUJI 離線影像工作台")
         self.geometry("1360x800")
         self.minsize(1120, 680)
+        self.configure(bg=MUJI_BG)
 
-        self.style.configure(".", font=("Microsoft JhengHei UI", 10))
-        self.style.configure("Title.TLabel", font=("Microsoft JhengHei UI", 13, "bold"), foreground="#4A5D73")
-        self.style.configure("Sub.TLabel", font=("Microsoft JhengHei UI", 9), foreground="#6C7A89")
+        self._setup_muji_styles()
 
         self.processor = ImageProcessor()
         self.entries: list[FileEntry] = []
         self.selected_idx: int | None = None
         self._syncing_ui = False
         self._tk_img = None
+        self._dnd_status = "未啟用"
 
         self.show_original = tk.BooleanVar(value=False)
         self.exposure_var = tk.DoubleVar(value=0.0)
@@ -197,41 +191,81 @@ class EnhancerApp(ttk.Window):
         self.use_ai_var = tk.BooleanVar(value=False)
 
         self._build_ui()
-        self._enable_windows_drag_and_drop()
+        self.bind("<Control-v>", self._on_paste_files)
+        self.bind("<Control-V>", self._on_paste_files)
+        self.after(200, self._enable_windows_drag_and_drop)
+
+    def _setup_muji_styles(self):
+        s = self.style
+        s.configure(".", font=("Microsoft JhengHei UI", 10), background=MUJI_BG, foreground=MUJI_TEXT)
+        s.configure("Muji.TFrame", background=MUJI_BG)
+        s.configure("MujiCard.TFrame", background=MUJI_PANEL)
+        s.configure("Muji.TLabelframe", background=MUJI_PANEL, bordercolor=MUJI_BORDER, relief="solid")
+        s.configure("Muji.TLabelframe.Label", background=MUJI_PANEL, foreground=MUJI_ACCENT, font=("Microsoft JhengHei UI", 9, "bold"))
+        s.configure("MujiTitle.TLabel", background=MUJI_BG, foreground=MUJI_TEXT, font=("Microsoft JhengHei UI", 14, "bold"))
+        s.configure("MujiBadge.TLabel", background=MUJI_RED, foreground="#FFFFFF", font=("Microsoft JhengHei UI", 8, "bold"), padding=(6, 2))
+        s.configure("MujiSub.TLabel", background=MUJI_BG, foreground=MUJI_MUTED, font=("Microsoft JhengHei UI", 9))
+        s.configure("MujiCardSub.TLabel", background=MUJI_PANEL, foreground=MUJI_MUTED, font=("Microsoft JhengHei UI", 9))
+        s.configure("Muji.TCheckbutton", background=MUJI_PANEL, foreground=MUJI_TEXT)
+        s.configure("Muji.TSeparator", background=MUJI_BORDER)
+
+        s.configure("MujiPrimary.TButton", background=MUJI_ACCENT, foreground="#FFFFFF", bordercolor=MUJI_ACCENT, focusthickness=0)
+        s.map("MujiPrimary.TButton", background=[("active", MUJI_SELECT)])
+
+        s.configure("MujiSoft.TButton", background=MUJI_CARD, foreground=MUJI_TEXT, bordercolor=MUJI_BORDER)
+        s.map("MujiSoft.TButton", background=[("active", MUJI_BORDER)])
+
+        s.configure("MujiDanger.TButton", background=MUJI_PANEL, foreground=MUJI_RED, bordercolor=MUJI_BORDER)
+        s.map("MujiDanger.TButton", background=[("active", "#F3E7E6")])
+
+        s.configure("Muji.Horizontal.TScale", background=MUJI_PANEL, troughcolor=MUJI_CARD, bordercolor=MUJI_BORDER)
 
     def _build_ui(self):
-        top = ttk.Frame(self, padding=(16, 10))
+        # 頂部無印風標題列
+        top = ttk.Frame(self, style="Muji.TFrame", padding=(20, 14))
         top.pack(fill=X)
-        ttk.Label(top, text="離線影像清晰與色彩增強工作台", style="Title.TLabel").pack(side=LEFT)
+        ttk.Label(top, text="MUJI", style="MujiBadge.TLabel").pack(side=LEFT, padx=(0, 10))
+        ttk.Label(top, text="離線影像清晰與色彩工作台", style="MujiTitle.TLabel").pack(side=LEFT)
 
         ai_txt = (
             f"AI 模型：{self.processor.model_name} (DirectML)"
             if self.processor.ort_session
-            else "AI 模型：未載入（僅傳統銳化＋色彩調整）"
+            else "AI 模型：未載入（傳統銳化＋色彩調整）"
         )
-        ttk.Label(top, text=ai_txt, style="Sub.TLabel").pack(side=RIGHT)
-        ttk.Separator(self).pack(fill=X)
+        ttk.Label(top, text=ai_txt, style="MujiSub.TLabel").pack(side=RIGHT)
+        ttk.Separator(self, style="Muji.TSeparator").pack(fill=X)
 
-        main = ttk.Frame(self, padding=12)
+        main = ttk.Frame(self, style="Muji.TFrame", padding=16)
         main.pack(fill=BOTH, expand=YES)
 
-        # 1. 左側：多檔拖拉與檔名清單面板
-        file_panel = ttk.Labelframe(main, text=" 檔案清單（可拖曳多檔） ", padding=10, width=280)
-        file_panel.pack(side=LEFT, fill=Y, padx=(0, 12))
+        # 1. 左側：多檔拖拉與檔名清單
+        file_panel = ttk.Labelframe(main, text=" 檔案清單 / 拖曳區 ", style="Muji.TLabelframe", padding=12, width=290)
+        file_panel.pack(side=LEFT, fill=Y, padx=(0, 14))
         file_panel.pack_propagate(False)
 
-        drop_hint = ttk.Label(
+        drop_box = tk.Frame(
             file_panel,
-            text="將多張圖片拖曳至此處\n或按下方「加入檔案」",
-            justify=CENTER,
-            anchor=CENTER,
-            padding=12,
-            bootstyle="inverse-secondary",
+            bg=MUJI_CARD,
+            highlightbackground=MUJI_BORDER,
+            highlightthickness=1,
+            padx=10,
+            pady=12,
+            cursor="hand2",
         )
-        drop_hint.pack(fill=X, pady=(0, 8))
-        drop_hint.bind("<Button-1>", lambda e: self.add_files())
+        drop_box.pack(fill=X, pady=(0, 10))
+        drop_lbl = tk.Label(
+            drop_box,
+            text="拖曳多張圖片至此\n或點擊加入檔案（亦支援 Ctrl+V）",
+            bg=MUJI_CARD,
+            fg=MUJI_TEXT,
+            font=("Microsoft JhengHei UI", 9),
+            justify=CENTER,
+        )
+        drop_lbl.pack(fill=X)
+        drop_box.bind("<Button-1>", lambda e: self.add_files())
+        drop_lbl.bind("<Button-1>", lambda e: self.add_files())
 
-        list_wrap = ttk.Frame(file_panel)
+        list_wrap = tk.Frame(file_panel, bg=MUJI_PANEL, highlightbackground=MUJI_BORDER, highlightthickness=1)
         list_wrap.pack(fill=BOTH, expand=YES)
 
         scrollbar = ttk.Scrollbar(list_wrap, orient=VERTICAL)
@@ -240,13 +274,12 @@ class EnhancerApp(ttk.Window):
             selectmode=tk.SINGLE,
             activestyle="none",
             font=("Microsoft JhengHei UI", 9),
-            bg="#F7F9FB",
-            fg="#2C3E50",
-            selectbackground="#5B7C99",
+            bg=MUJI_PANEL,
+            fg=MUJI_TEXT,
+            selectbackground=MUJI_SELECT,
             selectforeground="#FFFFFF",
             relief=FLAT,
-            highlightthickness=1,
-            highlightbackground="#D0D7DE",
+            highlightthickness=0,
             yscrollcommand=scrollbar.set,
         )
         scrollbar.config(command=self.file_listbox.yview)
@@ -254,80 +287,98 @@ class EnhancerApp(ttk.Window):
         scrollbar.pack(side=RIGHT, fill=Y)
         self.file_listbox.bind("<<ListboxSelect>>", self.on_select_file)
 
-        btn_row1 = ttk.Frame(file_panel)
-        btn_row1.pack(fill=X, pady=(8, 4))
-        ttk.Button(btn_row1, text="加入檔案", bootstyle="primary", command=self.add_files).pack(side=LEFT, fill=X, expand=YES, padx=(0, 4))
-        ttk.Button(btn_row1, text="清除所選", bootstyle="warning-outline", command=self.remove_selected).pack(side=LEFT, fill=X, expand=YES, padx=(4, 0))
+        btn_row1 = ttk.Frame(file_panel, style="MujiCard.TFrame")
+        btn_row1.pack(fill=X, pady=(10, 6))
+        ttk.Button(btn_row1, text="加入檔案", style="MujiPrimary.TButton", command=self.add_files).pack(side=LEFT, fill=X, expand=YES, padx=(0, 4))
+        ttk.Button(btn_row1, text="清除所選", style="MujiSoft.TButton", command=self.remove_selected).pack(side=LEFT, fill=X, expand=YES, padx=(4, 0))
+        ttk.Button(file_panel, text="清空全部", style="MujiDanger.TButton", command=self.clear_all).pack(fill=X)
 
-        ttk.Button(file_panel, text="清空全部", bootstyle="danger-outline", command=self.clear_all).pack(fill=X)
+        # 2. 中央：預覽區＋單張輸出
+        preview_panel = ttk.Frame(main, style="Muji.TFrame")
+        preview_panel.pack(side=LEFT, fill=BOTH, expand=YES, padx=(0, 14))
 
-        # 2. 中央：即時預覽區＋單張輸出
-        preview_panel = ttk.Frame(main)
-        preview_panel.pack(side=LEFT, fill=BOTH, expand=YES, padx=(0, 12))
-
-        self.canvas = tk.Canvas(preview_panel, bg="#E8EDF2", highlightthickness=1, highlightbackground="#C8D2DC")
+        self.canvas = tk.Canvas(
+            preview_panel,
+            bg=MUJI_CARD,
+            highlightthickness=1,
+            highlightbackground=MUJI_BORDER,
+        )
         self.canvas.pack(fill=BOTH, expand=YES)
         self.canvas.bind("<Configure>", lambda e: self.refresh_canvas())
 
-        p_bar = ttk.Frame(preview_panel, padding=(0, 8, 0, 0))
+        p_bar = ttk.Frame(preview_panel, style="Muji.TFrame", padding=(0, 10, 0, 0))
         p_bar.pack(fill=X)
 
-        ttk.Checkbutton(
+        tk.Checkbutton(
             p_bar,
             text="檢視原圖",
             variable=self.show_original,
             command=self.refresh_canvas,
-            bootstyle="round-toggle",
+            bg=MUJI_BG,
+            fg=MUJI_TEXT,
+            activebackground=MUJI_BG,
+            selectcolor=MUJI_PANEL,
+            font=("Microsoft JhengHei UI", 9),
         ).pack(side=LEFT)
 
-        self.info_label = ttk.Label(p_bar, text="尚未選擇檔案", style="Sub.TLabel")
+        self.info_label = ttk.Label(p_bar, text="尚未選擇檔案", style="MujiSub.TLabel")
         self.info_label.pack(side=LEFT, padx=14)
 
-        ttk.Button(p_bar, text="單張輸出", bootstyle="success", command=self.export_single).pack(side=RIGHT)
+        ttk.Button(p_bar, text="單張輸出", style="MujiPrimary.TButton", command=self.export_single).pack(side=RIGHT)
 
-        # 3. 右側：參數調整＋批次輸出已修改檔案
-        ctrl_panel = ttk.Frame(main, width=300)
+        # 3. 右側：調整面板＋批次輸出
+        ctrl_panel = ttk.Frame(main, style="Muji.TFrame", width=310)
         ctrl_panel.pack(side=RIGHT, fill=Y)
         ctrl_panel.pack_propagate(False)
 
-        color_box = ttk.Labelframe(ctrl_panel, text=" 色彩與曝光 ", padding=12)
-        color_box.pack(fill=X, pady=(0, 10))
+        color_box = ttk.Labelframe(ctrl_panel, text=" 色彩與曝光 ", style="Muji.TLabelframe", padding=14)
+        color_box.pack(fill=X, pady=(0, 12))
         self._add_slider(color_box, "曝光補償 (EV)", self.exposure_var, -2.0, 2.0, 0.05)
         self._add_slider(color_box, "對比度", self.contrast_var, 0.5, 2.0, 0.05)
         self._add_slider(color_box, "飽和度", self.saturation_var, 0.0, 2.5, 0.05)
 
-        sharp_box = ttk.Labelframe(ctrl_panel, text=" 清晰度與去模糊 ", padding=12)
-        sharp_box.pack(fill=X, pady=(0, 10))
+        sharp_box = ttk.Labelframe(ctrl_panel, text=" 清晰度與去模糊 ", style="Muji.TLabelframe", padding=14)
+        sharp_box.pack(fill=X, pady=(0, 12))
         self._add_slider(sharp_box, "傳統銳化 (USM)", self.sharpness_var, 0.0, 3.0, 0.1)
 
-        ttk.Checkbutton(
+        tk.Checkbutton(
             sharp_box,
             text="雙邊降噪",
             variable=self.denoise_var,
             command=self.on_param_changed,
+            bg=MUJI_PANEL,
+            fg=MUJI_TEXT,
+            activebackground=MUJI_PANEL,
+            selectcolor=MUJI_CARD,
+            font=("Microsoft JhengHei UI", 9),
         ).pack(anchor=W, pady=(4, 2))
 
-        ai_chk = ttk.Checkbutton(
+        ai_chk = tk.Checkbutton(
             sharp_box,
             text="AI 去模糊 / 超解析",
             variable=self.use_ai_var,
             command=self.on_param_changed,
+            bg=MUJI_PANEL,
+            fg=MUJI_TEXT,
+            activebackground=MUJI_PANEL,
+            selectcolor=MUJI_CARD,
+            font=("Microsoft JhengHei UI", 9),
         )
         ai_chk.pack(anchor=W, pady=(2, 0))
         if not self.processor.ort_session:
             ai_chk.configure(state=DISABLED)
 
-        ttk.Button(ctrl_panel, text="重設目前檔案參數", bootstyle="secondary-outline", command=self.reset_current_params).pack(fill=X, pady=(0, 8))
-        ttk.Button(ctrl_panel, text="批次輸出已修改檔案", bootstyle="info", command=self.export_modified_batch).pack(fill=X, ipady=4)
+        ttk.Button(ctrl_panel, text="重設目前檔案參數", style="MujiSoft.TButton", command=self.reset_current_params).pack(fill=X, pady=(0, 8))
+        ttk.Button(ctrl_panel, text="批次輸出已修改檔案", style="MujiPrimary.TButton", command=self.export_modified_batch).pack(fill=X, ipady=4)
 
-        self.status_label = ttk.Label(ctrl_panel, text="狀態：就緒", style="Sub.TLabel", wraplength=290)
+        self.status_label = ttk.Label(ctrl_panel, text="狀態：就緒", style="MujiSub.TLabel", wraplength=300)
         self.status_label.pack(anchor=W, pady=(12, 0))
 
     def _add_slider(self, parent, label, var, min_v, max_v, step):
-        row = ttk.Frame(parent)
+        row = ttk.Frame(parent, style="MujiCard.TFrame")
         row.pack(fill=X, pady=(3, 0))
-        ttk.Label(row, text=label).pack(side=LEFT)
-        val_lbl = ttk.Label(row, text=f"{var.get():.2f}", style="Sub.TLabel")
+        ttk.Label(row, text=label, style="MujiCardSub.TLabel").pack(side=LEFT)
+        val_lbl = ttk.Label(row, text=f"{var.get():.2f}", style="MujiCardSub.TLabel")
         val_lbl.pack(side=RIGHT)
 
         def on_slide(v):
@@ -335,19 +386,35 @@ class EnhancerApp(ttk.Window):
             val_lbl.configure(text=f"{snapped:.2f}")
             self.on_param_changed()
 
-        ttk.Scale(parent, from_=min_v, to=max_v, variable=var, command=on_slide).pack(fill=X, pady=(2, 6))
+        ttk.Scale(parent, style="Muji.Horizontal.TScale", from_=min_v, to=max_v, variable=var, command=on_slide).pack(fill=X, pady=(2, 8))
 
     def _enable_windows_drag_and_drop(self):
         if not HAS_WIN_DND:
             return
         try:
-            hwnd = int(self.winfo_id())
+            user32 = ctypes.windll.user32
             shell32 = ctypes.windll.shell32
-            shell32.DragAcceptFiles(hwnd, True)
-            self._old_wndproc = None
 
-            WNDPROC = ctypes.WINFUNCTYPE(wintypes.LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+            hwnd = user32.GetAncestor(int(self.winfo_id()), 2)  # GA_ROOT = 2
+            if not hwnd:
+                hwnd = int(self.winfo_id())
+
+            shell32.DragAcceptFiles(hwnd, True)
+
             WM_DROPFILES = 0x0233
+            GWL_WNDPROC = -4
+            WNDPROC = ctypes.WINFUNCTYPE(wintypes.LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            if sys.maxsize > 2**32:
+                get_wndproc = user32.GetWindowLongPtrW
+                set_wndproc = user32.SetWindowLongPtrW
+                get_wndproc.restype = ctypes.c_ssize_t
+                set_wndproc.restype = ctypes.c_ssize_t
+            else:
+                get_wndproc = user32.GetWindowLongW
+                set_wndproc = user32.SetWindowLongW
+                get_wndproc.restype = ctypes.c_long
+                set_wndproc.restype = ctypes.c_long
 
             def py_wndproc(h, msg, wparam, lparam):
                 if msg == WM_DROPFILES:
@@ -362,13 +429,25 @@ class EnhancerApp(ttk.Window):
                     shell32.DragFinish(hdrop)
                     self.after(0, lambda p=paths: self.add_paths(p))
                     return 0
-                return ctypes.windll.user32.CallWindowProcW(self._old_wndproc, h, msg, wparam, lparam)
+                return user32.CallWindowProcW(self._old_wndproc, h, msg, wparam, lparam)
 
             self._wndproc_ref = WNDPROC(py_wndproc)
-            GWL_WNDPROC = -4
-            self._old_wndproc = ctypes.windll.user32.SetWindowLongPtrW(hwnd, GWL_WNDPROC, self._wndproc_ref)
+            self._old_wndproc = set_wndproc(hwnd, GWL_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p).value)
+            self._dnd_status = "已啟用"
+        except Exception as e:
+            self._dnd_status = f"受限({e})"
+            self.status_label.configure(text=f"狀態：拖曳 {self._dnd_status}，可用「加入檔案」或 Ctrl+V")
+
+    def _on_paste_files(self, event=None):
+        """支援從剪貼簿貼上檔案路徑（如在檔案總管複製後按 Ctrl+V）"""
+        try:
+            clip = self.clipboard_get()
         except Exception:
-            pass
+            return
+        lines = [line.strip().strip('"') for line in clip.splitlines() if line.strip()]
+        valid = [p for p in lines if Path(p).exists()]
+        if valid:
+            self.add_paths(valid)
 
     def add_files(self):
         paths = filedialog.askopenfilenames(
@@ -403,16 +482,15 @@ class EnhancerApp(ttk.Window):
     def _refresh_listbox(self):
         self.file_listbox.delete(0, END)
         for entry in self.entries:
-            mark = "✓ " if entry.params.modified else "  "
+            mark = "● " if entry.params.modified else "  "
             self.file_listbox.insert(END, f"{mark}{entry.path.name}")
         if self.selected_idx is not None and 0 <= self.selected_idx < len(self.entries):
             self.file_listbox.selection_set(self.selected_idx)
 
     def on_select_file(self, event=None):
         sel = self.file_listbox.curselection()
-        if not sel:
-            return
-        self.select_index(sel[0])
+        if sel:
+            self.select_index(sel[0])
 
     def select_index(self, idx: int):
         if idx < 0 or idx >= len(self.entries):
@@ -497,8 +575,7 @@ class EnhancerApp(ttk.Window):
             self.info_label.configure(text="尚未選擇檔案")
             self.status_label.configure(text="狀態：已清除所選檔案")
         else:
-            next_idx = min(self.selected_idx, len(self.entries) - 1)
-            self.select_index(next_idx)
+            self.select_index(min(self.selected_idx, len(self.entries) - 1))
 
     def clear_all(self):
         if not self.entries:
